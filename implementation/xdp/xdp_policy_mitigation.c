@@ -7,6 +7,7 @@
 
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_endian.h>
+#include "packet_classification.h"
 
 #define WINDOW_BUCKETS 10
 #define BUCKET_NS 1000000000ULL
@@ -154,8 +155,22 @@ int xdp_source_policy(struct xdp_md *ctx)
         key.protocol_class = PROTO_UDP;
         classified = 1;
     } else if (iph->protocol == IPV4_PROTO_ICMP) {
-        key.protocol_class = PROTO_ICMP;
-        classified = 1;
+        /*
+         * Do not classify IPv4 fragments or ICMP errors as echo traffic.
+         * Preserve PMTUD-related ICMP errors and other control messages.
+         */
+        __u16 frag = bpf_ntohs(iph->frag_off);
+        if (frag & (IPV4_FRAG_MF | IPV4_FRAG_OFFSET))
+            return XDP_PASS;
+
+        struct icmphdr *icmp = (void *)iph + ihl_bytes;
+        if ((void *)(icmp + 1) > data_end)
+            return XDP_PASS;
+
+        if (xdp_is_icmp_echo_request(icmp->type, icmp->code)) {
+            key.protocol_class = PROTO_ICMP;
+            classified = 1;
+        }
     } else if (iph->protocol == IPV4_PROTO_TCP) {
         __u16 frag = bpf_ntohs(iph->frag_off);
 
@@ -167,7 +182,12 @@ int xdp_source_policy(struct xdp_md *ctx)
         if ((void *)(tcp + 1) > data_end)
             return XDP_PASS;
 
-        if (tcp->syn && !tcp->ack) {
+        /*
+         * Match only initial SYN packets, permitting ECE/CWR flags.
+         * This excludes SYN+FIN, SYN+RST, SYN+PSH, SYN+URG and SYN+ACK.
+         */
+        unsigned char tcp_flags = *((unsigned char *)tcp + 13);
+        if (tcp->doff >= 5 && xdp_is_initial_tcp_syn(tcp_flags)) {
             key.protocol_class = PROTO_TCP_SYN;
             classified = 1;
         }
